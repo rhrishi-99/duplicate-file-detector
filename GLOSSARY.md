@@ -29,3 +29,16 @@ _Avoid_: Failed file, error file
 **Exclusion**:
 A directory named with `--exclude`, pruned with its whole subtree before any content is read.
 _Avoid_: Ignore, blacklist
+
+## Acting on duplicates
+
+**Kept file**:
+The one distinct filesystem object in a duplicate group that an action never touches, chosen by the `--keep` rule.
+_Avoid_: Original, master
+
+**Action**:
+Deleting or moving the paths of every other object in a duplicate group, after the user confirms the group.
+_Avoid_: Cleanup, dedupe
+
+**Failed action**:
+A path that was not deleted or moved, because of an error or because it no longer matched the kept file byte for byte.
