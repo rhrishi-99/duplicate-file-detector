@@ -1,15 +1,16 @@
 #include "dupfinder.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
-#include <cstdio>
-#include <cstring>
-#include <fstream>
+#include <exception>
 #include <map>
-#include <optional>
 #include <ostream>
 #include <sstream>
+#include <thread>
 #include <unordered_set>
+
+#include "content.hpp"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -20,31 +21,29 @@
 #endif
 
 namespace dupfinder {
-namespace {
 
-constexpr std::size_t kBuf = 64 * 1024;
-constexpr std::uintmax_t kN = 4096;  // partial-hash window (head and tail)
-
-struct Entry {
-  fs::path p;
-  std::string s;  // u8(p)
-};
-using Rep = std::vector<Entry>;  // hard links of one object; [0] is the representative
-
-std::string u8(const fs::path& p) {
+std::string toU8(const fs::path& p) {
   std::string s = p.generic_u8string();
   if (s.rfind("//?/", 0) == 0) s.erase(0, 4);  // Windows extended-length prefix
   return s;
 }
 
 // shortcut: ASCII-only case folding, non-ASCII Windows paths compare case-sensitively; upgrade if that bites.
-std::string key(const fs::path& p) {
-  std::string s = u8(p);
+std::string pathKey(const fs::path& p) {
+  std::string s = toU8(p);
 #ifdef _WIN32
   for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 #endif
   return s;
 }
+
+namespace {
+
+struct Entry {
+  fs::path p;
+  std::string s;  // toU8(p)
+};
+using Rep = std::vector<Entry>;  // hard links of one object; [0] is the representative
 
 bool isReparsePoint(const fs::path& p) {
 #ifdef _WIN32
@@ -56,87 +55,107 @@ bool isReparsePoint(const fs::path& p) {
 #endif
 }
 
-// FNV-1a, 64-bit. Only narrows candidates; byte comparison decides.
-struct Fnv {
-  std::uint64_t h = 14695981039346656037ull;
-  void add(const char* d, std::size_t n) {
-    for (std::size_t i = 0; i < n; ++i) {
-      h ^= static_cast<unsigned char>(d[i]);
-      h *= 1099511628211ull;
-    }
-  }
+// Everything one size group produces. Kept per group so parallel runs merge in a fixed order.
+struct SizeGroupResult {
+  std::vector<Group> groups;
+  std::uint64_t skipped = 0;
+  std::string warnings;
+  bool changed = false;  // a file's size differs from the walk's record (FR-8)
 };
 
-bool hashRange(std::ifstream& f, std::uintmax_t off, std::uintmax_t len, std::vector<char>& buf, Fnv& h) {
-  f.clear();
-  f.seekg(static_cast<std::streamoff>(off));
-  if (!f) return false;
-  while (len) {
-    auto n = static_cast<std::size_t>(std::min<std::uintmax_t>(len, buf.size()));
-    f.read(buf.data(), static_cast<std::streamsize>(n));
-    if (static_cast<std::size_t>(f.gcount()) != n) return false;
-    h.add(buf.data(), n);
-    len -= n;
+// Stages 2 and 3 for files that share one size.
+SizeGroupResult processSizeGroup(std::uintmax_t size, std::vector<Entry>& files, bool verbose,
+                                 std::vector<char>& buf, std::vector<char>& buf2) {
+  SizeGroupResult out;
+  auto drop = [&](const Rep& rep) {
+    std::error_code e1;
+    if (fs::file_size(rep[0].p, e1) != size && !e1) out.changed = true;
+    ++out.skipped;
+    if (verbose) out.warnings += "warning: " + rep[0].s + ": unreadable or changed during scan\n";
+  };
+  auto emit = [&](const std::vector<Rep>& reps) {
+    Group g{size, {}, reps.size() - 1};
+    for (std::size_t o = 0; o < reps.size(); ++o)
+      for (std::size_t i = 0; i < reps[o].size(); ++i) g.members.push_back({reps[o][i].s, i > 0, o});
+    std::sort(g.members.begin(), g.members.end(), [](const Member& a, const Member& b) { return a.path < b.path; });
+    out.groups.push_back(std::move(g));
+  };
+
+  std::sort(files.begin(), files.end(), [](const Entry& a, const Entry& b) { return a.s < b.s; });
+
+  // Stage 2: head+tail hash.
+  std::map<std::uint64_t, std::vector<Entry>> byPartial;
+  for (const Entry& f : files) {
+    auto h = partialHash(f.p, size, buf);
+    if (!h) drop({f});
+    else byPartial[*h].push_back(f);
   }
-  return true;
-}
 
-bool atEof(std::ifstream& f) { return f.peek() == std::char_traits<char>::eof(); }
+  for (auto& [ph, cand] : byPartial) {
+    if (cand.size() < 2) continue;
 
-// Head+tail hash, or the whole file when size <= 2N. nullopt: unreadable or size changed.
-std::optional<std::uint64_t> partialHash(const fs::path& p, std::uintmax_t size, std::vector<char>& buf) {
-  std::ifstream f(p, std::ios::binary);
-  if (!f) return std::nullopt;
-  Fnv h;
-  if (size <= 2 * kN) {
-    if (!hashRange(f, 0, size, buf, h) || !atEof(f)) return std::nullopt;
-  } else if (!hashRange(f, 0, kN, buf, h) || !hashRange(f, size - kN, kN, buf, h)) {
-    return std::nullopt;
+    // Collapse hard links. shortcut: done after stage 2 (not before) so the O(n^2)
+    // equivalent() calls only run inside small hash groups; output is the same.
+    std::vector<Rep> reps;
+    for (const Entry& e : cand) {
+      auto same = std::find_if(reps.begin(), reps.end(), [&](const Rep& rp) {
+        std::error_code e1;
+        return fs::equivalent(e.p, rp[0].p, e1) && !e1;
+      });
+      if (same != reps.end()) same->push_back(e);
+      else reps.push_back({e});
+    }
+    if (reps.size() < 2) continue;
+
+    // Stage 3: full hash (not needed when stage 2 already hashed the whole file).
+    std::map<std::uint64_t, std::vector<Rep>> buckets;
+    if (size <= 2 * kN) {
+      buckets[0] = std::move(reps);
+    } else {
+      for (Rep& rp : reps) {
+        auto h = fullHash(rp[0].p, size, buf);
+        if (!h) drop(rp);
+        else buckets[*h].push_back(std::move(rp));
+      }
+    }
+
+    // Confirm by byte comparison; non-matches go back in the pool until all are placed.
+    for (auto& [fh, pool] : buckets) {
+      while (pool.size() >= 2) {
+        std::vector<Rep> matched{pool[0]}, rest;
+        bool firstBad = false;
+        for (std::size_t i = 1; i < pool.size() && !firstBad; ++i) {
+          switch (compare(pool[0][0].p, pool[i][0].p, size, buf, buf2)) {
+            case Cmp::Equal: matched.push_back(pool[i]); break;
+            case Cmp::Different: rest.push_back(pool[i]); break;
+            case Cmp::BadB: drop(pool[i]); break;
+            case Cmp::BadA: firstBad = true; break;
+          }
+        }
+        if (firstBad) {
+          drop(pool[0]);
+          pool.erase(pool.begin());  // retry the rest without it
+          continue;
+        }
+        if (matched.size() >= 2) emit(matched);
+        pool = std::move(rest);
+      }
+    }
   }
-  return h.h;
+  return out;
 }
-
-std::optional<std::uint64_t> fullHash(const fs::path& p, std::uintmax_t size, std::vector<char>& buf) {
-  std::ifstream f(p, std::ios::binary);
-  if (!f) return std::nullopt;
-  Fnv h;
-  if (!hashRange(f, 0, size, buf, h) || !atEof(f)) return std::nullopt;
-  return h.h;
-}
-
-enum class Cmp { Equal, Different, BadA, BadB };
-
-Cmp compare(const fs::path& a, const fs::path& b, std::uintmax_t size, std::vector<char>& ba, std::vector<char>& bb) {
-  std::ifstream fa(a, std::ios::binary), fb(b, std::ios::binary);
-  if (!fa) return Cmp::BadA;
-  if (!fb) return Cmp::BadB;
-  for (std::uintmax_t left = size; left;) {
-    auto n = static_cast<std::size_t>(std::min<std::uintmax_t>(left, ba.size()));
-    fa.read(ba.data(), static_cast<std::streamsize>(n));
-    if (static_cast<std::size_t>(fa.gcount()) != n) return Cmp::BadA;
-    fb.read(bb.data(), static_cast<std::streamsize>(n));
-    if (static_cast<std::size_t>(fb.gcount()) != n) return Cmp::BadB;
-    if (std::memcmp(ba.data(), bb.data(), n) != 0) return Cmp::Different;
-    left -= n;
-  }
-  if (!atEof(fa)) return Cmp::BadA;
-  if (!atEof(fb)) return Cmp::BadB;
-  return Cmp::Equal;
-}
-
-}  // namespace
 
 // One full pass. `changed` is set when a file's size differs from what the walk recorded.
-static Result scanPass(const Options& o, std::ostream& err, bool& changed) {
+Result scanPass(const Options& o, std::ostream& err, bool& changed) {
   Result r;
   std::error_code ec;
 
   fs::path root = fs::canonical(o.root, ec);
-  if (ec) throw UsageError("cannot access '" + u8(o.root) + "': " + ec.message());
-  if (!fs::is_directory(root, ec)) throw UsageError("'" + u8(root) + "' is not a directory");
+  if (ec) throw UsageError("cannot access '" + toU8(o.root) + "': " + ec.message());
+  if (!fs::is_directory(root, ec)) throw UsageError("'" + toU8(root) + "' is not a directory");
   fs::directory_iterator(root, ec);
-  if (ec) throw UsageError("cannot read '" + u8(root) + "': " + ec.message());
-  r.root = u8(root);
+  if (ec) throw UsageError("cannot read '" + toU8(root) + "': " + ec.message());
+  r.root = toU8(root);
 
   auto skip = [&](const std::string& path, const std::string& why) {
     ++r.skipped;
@@ -145,23 +164,23 @@ static Result scanPass(const Options& o, std::ostream& err, bool& changed) {
 
   // Exclusions: canonicalize, validate, then prune during traversal.
   std::unordered_set<std::string> excl;
-  const std::string rk = key(root);
+  const std::string rk = pathKey(root);
   const std::string prefix = (!rk.empty() && rk.back() == '/') ? rk : rk + "/";
   for (const auto& e : o.excludes) {
     std::error_code e1, e2;
     fs::path abs = fs::absolute(e, e1);
     fs::path p = fs::weakly_canonical(abs, e2);
     if (e1 || e2 || !fs::is_directory(p, e1)) {
-      err << "warning: exclude '" << u8(e) << "' is not an existing directory; ignored\n";
+      err << "warning: exclude '" << toU8(e) << "' is not an existing directory; ignored\n";
       continue;
     }
-    std::string k = key(p);
+    std::string k = pathKey(p);
     if (k == rk) throw UsageError("the target directory itself is excluded");
     if (k.rfind(prefix, 0) != 0) {
-      err << "warning: exclude '" << u8(e) << "' is outside the target directory; ignored\n";
+      err << "warning: exclude '" << toU8(e) << "' is outside the target directory; ignored\n";
       continue;
     }
-    if (excl.insert(k).second) r.excluded.push_back(u8(p));
+    if (excl.insert(k).second) r.excluded.push_back(toU8(p));
   }
   std::sort(r.excluded.begin(), r.excluded.end());
 
@@ -176,21 +195,21 @@ static Result scanPass(const Options& o, std::ostream& err, bool& changed) {
     fs::file_status st = de.symlink_status(e);
     if (e) {
       it.disable_recursion_pending();
-      return skip(u8(p), e.message());
+      return skip(toU8(p), e.message());
     }
     if (fs::is_symlink(st) || isReparsePoint(p)) {
       it.disable_recursion_pending();
       return;
     }
     if (fs::is_directory(st)) {
-      if (excl.count(key(p))) {
+      if (excl.count(pathKey(p))) {
         it.disable_recursion_pending();
       } else {
         // skip_permission_denied hides unreadable directories, so probe to count them.
         fs::directory_iterator probe(p, e);
         if (e) {
           it.disable_recursion_pending();
-          skip(u8(p), e.message());
+          skip(toU8(p), e.message());
         }
       }
       return;
@@ -198,9 +217,9 @@ static Result scanPass(const Options& o, std::ostream& err, bool& changed) {
     if (!fs::is_regular_file(st)) return;  // FIFO, socket, device: never opened
     ++r.filesScanned;
     std::uintmax_t size = de.file_size(e);
-    if (e) return skip(u8(p), e.message());
+    if (e) return skip(toU8(p), e.message());
     if (size == 0 && !o.includeEmpty) return;
-    bySize[size].push_back({p, u8(p)});
+    bySize[size].push_back({p, toU8(p)});
   };
 
   while (it != end) {
@@ -212,88 +231,46 @@ static Result scanPass(const Options& o, std::ostream& err, bool& changed) {
     }
   }
 
-  std::vector<char> buf(kBuf), buf2(kBuf);
-  auto byPath = [](const Entry& a, const Entry& b) { return a.s < b.s; };
-
-  auto emit = [&](std::uintmax_t size, const std::vector<Rep>& reps) {
-    Group g{size, {}, reps.size() - 1};
-    for (const Rep& rep : reps)
-      for (std::size_t i = 0; i < rep.size(); ++i) g.members.push_back({rep[i].s, i > 0});
-    std::sort(g.members.begin(), g.members.end(), [](const Member& a, const Member& b) { return a.path < b.path; });
-    r.groups.push_back(std::move(g));
-  };
-
-  auto drop = [&](const Rep& rep, std::uintmax_t size) {
-    std::error_code e1;
-    if (fs::file_size(rep[0].p, e1) != size && !e1) changed = true;
-    skip(rep[0].s, "unreadable or changed during scan");
-  };
-
   if (o.afterWalk) o.afterWalk();
 
-  for (auto& [size, files] : bySize) {
-    if (files.size() < 2) continue;  // stage 1: unique size, no I/O
-    std::sort(files.begin(), files.end(), byPath);
+  // Stages 2-3, one task per size group with 2+ files (stage 1 drops the rest unread).
+  // shortcut: one huge size group is one task and won't parallelize; split stage 3 per bucket if profiling shows it.
+  std::vector<std::pair<std::uintmax_t, std::vector<Entry>*>> tasks;
+  for (auto& [size, files] : bySize)
+    if (files.size() >= 2) tasks.push_back({size, &files});
+  std::vector<SizeGroupResult> slots(tasks.size());
 
-    // Stage 2: head+tail hash.
-    std::map<std::uint64_t, std::vector<Entry>> byPartial;
-    for (const Entry& f : files) {
-      auto h = partialHash(f.p, size, buf);
-      if (!h) drop({f}, size);
-      else byPartial[*h].push_back(f);
+  unsigned jobs = o.jobs ? o.jobs : std::max(1u, std::thread::hardware_concurrency());
+  jobs = static_cast<unsigned>(std::min<std::size_t>(jobs, tasks.size()));
+  std::atomic<std::size_t> next{0};
+  std::exception_ptr failure;
+  std::atomic<bool> failed{false};
+  auto worker = [&] {
+    std::vector<char> buf(kBuf), buf2(kBuf);
+    try {
+      while (!failed) {
+        std::size_t i = next++;
+        if (i >= tasks.size()) break;
+        slots[i] = processSizeGroup(tasks[i].first, *tasks[i].second, o.verbose, buf, buf2);
+      }
+    } catch (...) {
+      if (!failed.exchange(true)) failure = std::current_exception();
     }
+  };
+  if (jobs <= 1) {
+    worker();
+  } else {
+    std::vector<std::thread> pool;
+    for (unsigned t = 0; t < jobs; ++t) pool.emplace_back(worker);
+    for (auto& t : pool) t.join();
+  }
+  if (failure) std::rethrow_exception(failure);
 
-    for (auto& [ph, cand] : byPartial) {
-      if (cand.size() < 2) continue;
-
-      // Collapse hard links. shortcut: done after stage 2 (not before) so the O(n^2)
-      // equivalent() calls only run inside small hash groups; output is the same.
-      std::vector<Rep> reps;
-      for (const Entry& e : cand) {
-        auto same = std::find_if(reps.begin(), reps.end(), [&](const Rep& rp) {
-          std::error_code e1;
-          return fs::equivalent(e.p, rp[0].p, e1) && !e1;
-        });
-        if (same != reps.end()) same->push_back(e);
-        else reps.push_back({e});
-      }
-      if (reps.size() < 2) continue;
-
-      // Stage 3: full hash (not needed when stage 2 already hashed the whole file).
-      std::map<std::uint64_t, std::vector<Rep>> buckets;
-      if (size <= 2 * kN) {
-        buckets[0] = std::move(reps);
-      } else {
-        for (Rep& rp : reps) {
-          auto h = fullHash(rp[0].p, size, buf);
-          if (!h) drop(rp, size);
-          else buckets[*h].push_back(std::move(rp));
-        }
-      }
-
-      // Confirm by byte comparison; non-matches go back in the pool until all are placed.
-      for (auto& [fh, pool] : buckets) {
-        while (pool.size() >= 2) {
-          std::vector<Rep> matched{pool[0]}, rest;
-          bool firstBad = false;
-          for (std::size_t i = 1; i < pool.size() && !firstBad; ++i) {
-            switch (compare(pool[0][0].p, pool[i][0].p, size, buf, buf2)) {
-              case Cmp::Equal: matched.push_back(pool[i]); break;
-              case Cmp::Different: rest.push_back(pool[i]); break;
-              case Cmp::BadB: drop(pool[i], size); break;
-              case Cmp::BadA: firstBad = true; break;
-            }
-          }
-          if (firstBad) {
-            drop(pool[0], size);
-            pool.erase(pool.begin());  // retry the rest without it
-            continue;
-          }
-          if (matched.size() >= 2) emit(size, matched);
-          pool = std::move(rest);
-        }
-      }
-    }
+  for (SizeGroupResult& s : slots) {  // size order, so output doesn't depend on thread timing
+    for (Group& g : s.groups) r.groups.push_back(std::move(g));
+    r.skipped += s.skipped;
+    err << s.warnings;
+    changed = changed || s.changed;
   }
 
   std::sort(r.groups.begin(), r.groups.end(), [](const Group& a, const Group& b) {
@@ -301,6 +278,8 @@ static Result scanPass(const Options& o, std::ostream& err, bool& changed) {
   });
   return r;
 }
+
+}  // namespace
 
 // FR-8: if any file changed size mid-scan, repeat the whole scan once so it is judged on its new content.
 // The first pass buffers its warnings, so a scan with no changes runs once. Changes during the second pass are skipped.
@@ -315,51 +294,6 @@ Result scan(const Options& o, std::ostream& err) {
   Options again = o;
   again.afterWalk = nullptr;
   return scanPass(again, err, changed);
-}
-
-std::string withCommas(std::uintmax_t n) {
-  std::string s = std::to_string(n);
-  for (int i = static_cast<int>(s.size()) - 3; i > 0; i -= 3) s.insert(static_cast<std::size_t>(i), ",");
-  return s;
-}
-
-std::string humanSize(std::uintmax_t bytes) {
-  static const char* units[] = {"B", "KiB", "MiB", "GiB", "TiB"};
-  if (bytes < 1024) return std::to_string(bytes) + " B";
-  double v = static_cast<double>(bytes);
-  int u = 0;
-  while (v >= 1024 && u < 4) v /= 1024, ++u;
-  char b[32];
-  std::snprintf(b, sizeof b, "%.2f %s", v, units[u]);
-  return b;
-}
-
-void printReport(std::ostream& out, const Result& r) {
-  out << "Scanning: " << r.root << "\n";
-  if (!r.excluded.empty()) {
-    out << "Excluded: ";
-    for (std::size_t i = 0; i < r.excluded.size(); ++i) out << (i ? ", " : "") << r.excluded[i];
-    out << "\n";
-  }
-  out << "\n";
-
-  std::uintmax_t copies = 0, reclaim = 0;
-  int n = 0;
-  for (const Group& g : r.groups) {
-    out << "Duplicate Group #" << ++n << " (Size: " << humanSize(g.size) << " / " << withCommas(g.size) << " bytes):\n";
-    for (const Member& m : g.members) out << "  - " << m.path << (m.hardLink ? " (hard link)" : "") << "\n";
-    out << "\n";
-    copies += g.redundant;
-    reclaim += g.size * g.redundant;
-  }
-  if (r.groups.empty()) out << "No duplicate files found.\n\n";
-
-  out << "Summary:\n"
-      << "  Files scanned: " << withCommas(r.filesScanned) << "\n"
-      << "  Duplicate groups found: " << withCommas(r.groups.size()) << "\n"
-      << "  Redundant copies: " << withCommas(copies) << " (reclaimable space: " << humanSize(reclaim) << " / "
-      << withCommas(reclaim) << " bytes)\n"
-      << "  Skipped/inaccessible items: " << withCommas(r.skipped) << "\n";
 }
 
 }  // namespace dupfinder
