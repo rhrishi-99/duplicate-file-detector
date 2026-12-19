@@ -1,7 +1,7 @@
 # Software Requirements Specification (SRS)
 ## Duplicate File Detector (C++ CLI Application)
 
-**Version:** 1.2 (FR-8 revised)
+**Version:** 2.0 (adds output formats, parallel hashing, actions on duplicates; hash changed to xxHash64)
 
 ---
 
@@ -11,12 +11,10 @@
 This document defines the functional, non-functional, and technical requirements for the **Duplicate File Detector**, a command-line interface (CLI) application written in C++. The application scans a specified directory tree, identifies files with identical content, and reports grouped duplicates to the user efficiently and safely.
 
 ### 1.2 Scope
-The application is a standalone, read-only command-line utility. It traverses file systems recursively, compares files based strictly on their binary content (ignoring filenames and metadata), and outputs structured results. It does **not** delete, move, or modify any files.
+The application is a standalone command-line utility. It traverses file systems recursively, compares files based strictly on their binary content (ignoring filenames and metadata), and outputs structured results. It is **read-only** unless an action flag (`--delete` or `--move-to`, see FR-11) is given.
 
-### 1.3 Out of Scope (v1)
-* Deleting, moving, or hard-linking duplicates.
-* Multithreaded / parallel hashing.
-* Machine-readable output formats (JSON, CSV).
+### 1.3 Out of Scope (v2)
+* Replacing duplicates with hard links.
 * Following symbolic links (see FR-5).
 * Scanning more than one root directory per invocation.
 
@@ -98,7 +96,7 @@ The application is a standalone, read-only command-line utility. It traverses fi
   * All file reads use a fixed-size buffer of **64 KiB**, allocated once per comparison/hash operation.
   * Detection proceeds in three stages; each stage only processes candidate groups with two or more members.
     1. **Stage 1 – Size grouping:** group files by exact size (`std::uintmax_t`). Groups with a single member are discarded. No file content is read.
-    2. **Stage 2 – Partial hash:** for each remaining file, hash the first `N = 4 KiB` and the last `N` bytes (or the whole file if it is ≤ `2N` bytes) with a fast non-cryptographic 64-bit hash (FNV-1a). Regroup by `(size, partial_hash)` and discard single-member groups.
+    2. **Stage 2 – Partial hash:** for each remaining file, hash the first `N = 4 KiB` and the last `N` bytes (or the whole file if it is ≤ `2N` bytes) with a fast non-cryptographic 64-bit hash (**xxHash64**, seed 0, implemented in-project and verified against the reference test vectors). Regroup by `(size, partial_hash)` and discard single-member groups.
     3. **Stage 3 – Full verification:** within each remaining group, compute a full-content 64-bit hash to sub-group candidates, then confirm each sub-group with chunked **byte-by-byte comparison** against the group's first file. Only confirmed files are reported. Files ≤ `2N` bytes were fully hashed in Stage 2 and go straight to byte-by-byte confirmation.
   * Hashes are used only to reduce comparisons; final duplicate status is decided by byte comparison, so hash collisions cannot cause false positives.
 
@@ -114,6 +112,32 @@ The application is a standalone, read-only command-line utility. It traverses fi
   * If a file cannot be opened, or the number of bytes read differs from the size recorded in Stage 1, the file is removed from its group, counted as skipped, and (with `--verbose`) a warning is written to `stderr`.
   * If removing a file leaves a group with fewer than two members, the group is discarded.
   * **Re-scan on size change:** if any dropped file's current size differs from the recorded size, the whole scan is repeated once, so that file is judged by its new size and content. Warnings and results come from the repeated scan only. Changes detected during the repeated scan are treated as above (dropped and counted as skipped); there is no third pass.
+
+### FR-9: Output Formats
+* **Description:** Results can be written as text (default), JSON, or CSV, selected with `--format text|json|csv`.
+* **Details:**
+  * **JSON:** one object: `{"root", "excluded": [...], "groups": [{"size", "files": [{"path", "hard_link"}]}], "summary": {"files_scanned", "groups", "redundant_copies", "reclaimable_bytes", "skipped"}}`. Strings are escaped per RFC 8259 (quote, backslash, control characters as `\u00XX`); UTF-8 passes through.
+  * **CSV:** header `group,size,path,hard_link`, one row per file, `group` numbered from 1. Fields containing a comma, quote, CR or LF are quoted per RFC 4180. No summary.
+  * Ordering and determinism are the same as text (FR-3). Warnings and errors stay on `stderr`.
+
+### FR-10: Parallel Hashing
+* **Description:** Stages 2 and 3 run on multiple threads.
+* **Details:**
+  * `-j N` / `--jobs N` sets the number of worker threads; the default is the hardware concurrency (minimum 1). `N` must be a positive integer.
+  * Output (stdout and stderr) must be byte-identical for every `N`.
+  * Each worker allocates its own 64 KiB buffers; peak memory remains independent of file size (NFR-2).
+
+### FR-11: Acting on Duplicates
+* **Description:** Optionally delete redundant copies, or move them to a folder.
+* **Details:**
+  * `--delete` and `--move-to <dir>` are mutually exclusive, and are only allowed with `--format text`. Otherwise exit `1`.
+  * **Kept file:** one distinct object per group is kept, chosen by `--keep first|oldest|newest|shortest` (default `first`: first path in sorted order; `oldest`/`newest` by last write time; `shortest` by path length). Ties fall back to sorted order.
+  * **Hard links:** paths of the kept object are never touched. For every other object in the group, the action applies to **all** of its paths, since removing only one name frees no space.
+  * **Confirmation:** after the report, each group is shown on `stderr` with its kept file and the files to act on, followed by the prompt `[y]es / [n]o / [a]ll remaining / [q]uit`, read from `stdin`. End of input counts as quit. `--yes` skips all prompts.
+  * Without `--yes`, if `stdin` is not a terminal, the program exits `1` before scanning, so a script can never hang or act unattended.
+  * **Re-verification:** immediately before acting on a file, it is compared byte-by-byte with the kept file. If they now differ, or either cannot be read, that file is skipped with a warning and counted as failed.
+  * **Move:** `<dir>` must be outside the target root (otherwise exit `1`); it is created if missing. Each file keeps its path relative to the root. An existing destination is never overwritten (that file fails). If a rename fails because the destination is on another filesystem, the file is copied, verified byte-by-byte, then removed.
+  * A summary line is added: `Deleted: N files (X freed)` or `Moved: N files (X)`, plus `Failed actions: N` when any failed.
 
 ---
 
@@ -156,6 +180,12 @@ dupfinder [OPTIONS] <target_directory>
 | `-h` | `--help` | None | Display usage instructions and exit. |
 | `-e` | `--exclude` | `<dir_path>` | Exclude a directory and its subtree from scanning. May be repeated. |
 | `-v` | `--verbose` | None | Print a warning to `stderr` for each skipped/inaccessible item. |
+|      | `--format` | `text\|json\|csv` | Output format (FR-9). Default `text`. |
+| `-j` | `--jobs` | `<N>` | Worker threads for hashing (FR-10). Default: hardware concurrency. |
+|      | `--delete` | None | Delete redundant copies after confirmation (FR-11). |
+|      | `--move-to` | `<dir_path>` | Move redundant copies into `<dir_path>` after confirmation (FR-11). |
+|      | `--keep` | `first\|oldest\|newest\|shortest` | Which file to keep in each group (FR-11). Default `first`. |
+|      | `--yes` | None | Act without prompting (FR-11). |
 |      | `--include-empty` | None | Treat zero-byte files as duplicates of each other (ignored by default). |
 
 Exactly one `<target_directory>` is required. Unknown options, a missing option argument, or a missing/extra positional argument are errors (exit code `1`).
@@ -185,6 +215,7 @@ Summary:
 * `0`: Completed successfully, whether or not duplicates were found and even if some items were skipped.
 * `1`: Invalid command-line arguments, or the target directory does not exist, is not a directory, is not readable, or is itself excluded.
 * `2`: Fatal runtime error (unexpected exception, out of memory, etc.).
+* `3`: Scan completed, but at least one requested action (FR-11) failed or was skipped by re-verification.
 
 ---
 
@@ -206,6 +237,11 @@ Summary:
 | 12 | Non-ASCII / Unicode paths | Handled and printed as UTF-8 (FR-3). |
 | 13 | Exclusion path missing or outside root | Warning; scan continues (FR-4). |
 | 14 | Target root itself excluded | Error, exit code `1` (FR-4). |
+| 15 | Path containing a comma, quote or non-ASCII characters | Correctly escaped in JSON and quoted in CSV (FR-9). |
+| 16 | File changed between the scan and its action | Re-verified; skipped and counted as failed (FR-11). |
+| 17 | `--move-to` destination already exists | That file is not moved and counts as failed (FR-11). |
+| 18 | Action requested with `stdin` not a terminal and no `--yes` | Exit `1` before scanning (FR-11). |
+| 19 | Redundant object with several hard-linked paths | All of its paths are acted on (FR-11). |
 
 ---
 
@@ -241,3 +277,13 @@ A test-fixture script (shell or CMake/CTest) must create a directory tree that r
 **CLI**
 - [ ] `--help` prints usage and exits `0`.
 - [ ] Unknown option, missing argument, or nonexistent target exits `1`.
+
+**v2**
+- [ ] xxHash64 matches the reference test vectors.
+- [ ] `--format json` output parses as JSON; `--format csv` parses as CSV; both contain every group member.
+- [ ] `-j 1` and `-j 8` produce byte-identical output.
+- [ ] `--delete --yes` and `--move-to <dir> --yes` leave exactly one object per group; moved files keep their relative paths.
+- [ ] Each `--keep` rule keeps the expected file.
+- [ ] A file modified between scan and action is not acted on, and the exit code is `3`.
+- [ ] CI builds and tests on Linux, macOS and Windows with warnings treated as errors, including POSIX-only cases (FIFO, unreadable entries, symlinks).
+- [ ] Peak memory while scanning two identical 1 GiB files grows by less than 32 MiB.
